@@ -1,0 +1,125 @@
+version: "3.8"
+
+x-hadoop-env: &hadoop_env
+  HDFS_NAMENODE_USER: "root"
+  HDFS_DATANODE_USER: "root"
+  HDFS_SECONDARYNAMENODE_USER: "root"
+  YARN_RESOURCEMANAGER_USER: "root"
+  YARN_NODEMANAGER_USER: "root"
+  HADOOP_LOG_DIR: "/opt/hadoop/logs"
+
+x-image: &hadoop_image
+  image: apache/hadoop:3.3.6
+  platform: linux/amd64
+  user: "root"
+  environment:
+    <<: *hadoop_env
+  volumes:
+    - ./conf:/opt/hadoop/etc/hadoop
+
+services:
+  namenode:
+    <<: *hadoop_image
+    container_name: namenode
+    hostname: namenode
+    ports:
+      - "9870:9870"   # HDFS NameNode UI
+      - "9000:9000"   # HDFS RPC
+    volumes:
+      - namenode:/hadoop/dfs/name
+      - ./conf:/opt/hadoop/etc/hadoop
+    command: >
+      bash -lc "
+        mkdir -p /hadoop/dfs/name /hadoop/dfs/data ${HADOOP_LOG_DIR} &&
+        chown -R root:root /hadoop ${HADOOP_LOG_DIR};
+        if [ ! -d /hadoop/dfs/name/current ]; then
+          hdfs namenode -format -nonInteractive;
+        fi;
+        hdfs --daemon start namenode;
+        sleep infinity
+      "
+
+  datanode:
+    <<: *hadoop_image
+    container_name: datanode
+    hostname: datanode
+    depends_on: [namenode]
+    volumes:
+      - datanode:/hadoop/dfs/data
+      - ./conf:/opt/hadoop/etc/hadoop
+    command: >
+      bash -lc "
+        mkdir -p /hadoop/dfs/data ${HADOOP_LOG_DIR} &&
+        chown -R root:root /hadoop ${HADOOP_LOG_DIR};
+        until nc -z namenode 9000; do echo 'esperando a namenode...'; sleep 2; done;
+        hdfs --daemon start datanode;
+        sleep infinity
+      "
+
+  resourcemanager:
+    image: apache/hadoop:3.3.6
+    platform: linux/amd64
+    user: "root"
+    container_name: resourcemanager
+    hostname: resourcemanager
+    depends_on: [namenode, datanode]
+    ports:
+      - "8088:8088"   # YARN UI
+    environment:
+      HDFS_NAMENODE_USER: "root"
+      HDFS_DATANODE_USER: "root"
+      HDFS_SECONDARYNAMENODE_USER: "root"
+      YARN_RESOURCEMANAGER_USER: "root"
+      YARN_NODEMANAGER_USER: "root"
+      HADOOP_LOG_DIR: "/opt/hadoop/logs"
+      # Fuerza propiedades de la web del RM a nivel JVM
+      HADOOP_OPTS: "-Dyarn.resourcemanager.webapp.address=0.0.0.0:8088 -Dyarn.http.policy=HTTP_ONLY"
+    volumes:
+      - ./conf:/opt/hadoop/etc/hadoop
+    command: >
+      bash -lc "
+        set -e
+        mkdir -p ${HADOOP_LOG_DIR};
+        # Arranque del RM en foreground (para que tome HADOOP_OPTS) y lo mandamos a bg
+        nohup bash -lc 'yarn resourcemanager' > ${HADOOP_LOG_DIR}/rm-foreground.log 2>&1 &
+        # Espera activa a que abra 8088
+        for i in {1..60}; do
+          if curl -fsS localhost:8088/ws/v1/cluster/info >/dev/null 2>&1; then
+            echo 'ResourceManager listo en 8088';
+            break;
+          fi;
+          echo 'esperando ResourceManager...'; sleep 2;
+        done;
+        # Mantén el contenedor vivo
+        sleep infinity
+      "
+
+  nodemanager:
+    <<: *hadoop_image
+    container_name: nodemanager
+    hostname: nodemanager
+    depends_on: [resourcemanager]
+    command: >
+      bash -lc "
+        mkdir -p ${HADOOP_LOG_DIR};
+        yarn --daemon start nodemanager;
+        sleep infinity
+      "
+
+  historyserver:
+    <<: *hadoop_image
+    container_name: historyserver
+    hostname: historyserver
+    depends_on: [resourcemanager]
+    ports:
+      - "19888:19888" # MapReduce HistoryServer UI
+    command: >
+      bash -lc "
+        mkdir -p ${HADOOP_LOG_DIR};
+        mapred --daemon start historyserver;
+        sleep infinity
+      "
+
+volumes:
+  namenode:
+  datanode:
